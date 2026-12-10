@@ -57,6 +57,58 @@ class _StubStorage:
         if chunk_count is not None:
             self.record.data.chunk_count = chunk_count
 
+    async def begin_knowledge_document_version(
+        self,
+        *,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        target_version: int,
+    ) -> bool:
+        """Mirror the storage version reservation."""
+        del user_id, knowledge_base_id, document_id
+        if self.record.data.target_version < target_version:
+            self.record.data.target_version = target_version
+        return True
+
+    async def activate_knowledge_document_version(
+        self,
+        *,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        target_version: int,
+        chunk_count: int,
+    ) -> bool:
+        """Mirror the atomic pointer switch and its ready transition."""
+        del user_id, knowledge_base_id, document_id
+        previous = self.record.data.active_version
+        self.record.data.active_version = target_version
+        self.record.data.target_version = target_version
+        self.record.data.chunk_count = chunk_count
+        if previous and previous != target_version:
+            self.record.data.stale_versions.append(previous)
+        self.record.status = "ready"
+        self.status_writes.append("ready")
+        return True
+
+    async def clear_stale_knowledge_document_versions(
+        self,
+        *,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        stale_versions: list[int],
+    ) -> None:
+        """Mirror stale-list trimming."""
+        del user_id, knowledge_base_id, document_id
+        removed = set(stale_versions)
+        self.record.data.stale_versions = [
+            version
+            for version in self.record.data.stale_versions
+            if version not in removed
+        ]
+
 
 class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
     """Completed documents survive redelivery; retries still run."""
@@ -187,7 +239,10 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
                 1,
                 ["parsing", "chunking", "indexing", "ready"],
                 1,
-                1,
+                # First publish shadow-writes v1 with no previous
+                # version to remove — the old pre-emptive delete (the
+                # retrieval-gap source) no longer runs.
+                0,
                 1,
             ),
         )
@@ -233,7 +288,10 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
             self.storage.record.data.error,
             "PermissionError: index creation denied",
         )
-        self.vectors.delete.assert_awaited_once()
+        # The shadow version was written but never activated; with no
+        # prior version there is nothing to garbage-collect, so no
+        # delete runs and the failure cannot create a retrieval gap.
+        self.vectors.delete.assert_not_awaited()
         self.vectors.insert.assert_awaited_once()
         await self.worker.process("owner", "kb-1", "doc-1")
         self.assertEqual(
@@ -262,7 +320,9 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
                 self.vectors.delete.await_count,
                 self.vectors.insert.await_count,
             ),
-            ("ready", "", 1, 2, 2, 1),
+            # First attempt fails before any vector write; the retry
+            # publishes v1 once and has no prior version to remove.
+            ("ready", "", 1, 2, 0, 1),
         )
 
     async def test_ready_document_is_reindexed_after_status_reset(
@@ -288,7 +348,10 @@ class IndexWorkerDuplicateTaskTest(IsolatedAsyncioTestCase):
                 self.vectors.delete.await_count,
                 self.vectors.insert.await_count,
             ),
-            ("ready", 1, 2, 2, 2),
+            # v1 is published first; the re-index shadow-writes v2 and
+            # only then garbage-collects v1 (one delete), so readers
+            # never see a gap during the switch.
+            ("ready", 1, 2, 1, 2),
         )
 
 

@@ -73,6 +73,11 @@ class _Storage:
                 filename=filename,
                 blob_uri=f"blob://{filename}",
                 size=size,
+                active_version=0,
+                target_version=0,
+                stale_versions=[],
+                chunk_count=0,
+                error=None,
             ),
         )
         self.statuses: list[str] = []
@@ -81,6 +86,54 @@ class _Storage:
         """Return the document carrying the parameterised content type."""
         del args
         return self.record
+
+    async def begin_knowledge_document_version(
+        self,
+        *,
+        target_version: int,
+        **kwargs: object,
+    ) -> bool:
+        """Mirror the storage version reservation."""
+        del kwargs
+        if self.record.data.target_version < target_version:
+            self.record.data.target_version = target_version
+        return True
+
+    async def activate_knowledge_document_version(
+        self,
+        *,
+        target_version: int,
+        chunk_count: int,
+        **kwargs: object,
+    ) -> bool:
+        """Mirror the atomic pointer switch."""
+        del kwargs
+        previous = self.record.data.active_version
+        self.record.data.active_version = target_version
+        self.record.data.target_version = target_version
+        self.record.data.chunk_count = chunk_count
+        if previous and previous != target_version:
+            self.record.data.stale_versions.append(previous)
+        self.record.status = "ready"
+        # The real storage flips status to "ready" inside the same
+        # atomic activation write, so mirror it in the transition log.
+        self.statuses.append("ready")
+        return True
+
+    async def clear_stale_knowledge_document_versions(
+        self,
+        *,
+        stale_versions: list[int],
+        **kwargs: object,
+    ) -> None:
+        """Mirror stale-list trimming after GC."""
+        del kwargs
+        removed = set(stale_versions)
+        self.record.data.stale_versions = [
+            version
+            for version in self.record.data.stale_versions
+            if version not in removed
+        ]
 
     async def update_knowledge_document_status(
         self,
@@ -101,11 +154,43 @@ class _Knowledge:
     def __init__(self) -> None:
         self.inserted_chunks: list[Chunk] = []
         self.inserted_metadata: dict[str, object] = {}
+        self.version_writes: list[tuple[str, int]] = []
+        self.version_deletes: list[tuple[str, int]] = []
         self.embedding_model = SimpleNamespace(supports_multimodal=False)
 
     async def delete_document(self, document_id: str) -> None:
         """Accept the worker's cleanup call."""
         del document_id
+
+    async def insert_document_version(
+        self,
+        *,
+        chunks: list[Chunk],
+        logical_document_id: str,
+        version: int,
+        document_metadata: dict[str, object],
+    ) -> str:
+        """Record a shadow write of one physical version."""
+        self.version_writes.append((logical_document_id, version))
+        self.inserted_chunks = chunks
+        # The real KnowledgeBase stamps internal version keys onto the
+        # chunks; this facade bypasses embedding, so mirror only the
+        # caller-supplied business metadata to keep existing assertions
+        # focused on filename/media_type/size.
+        self.inserted_metadata = {
+            key: value
+            for key, value in document_metadata.items()
+            if not key.startswith("_")
+        }
+        return f"{logical_document_id}#v{version}"
+
+    async def delete_document_version(
+        self,
+        logical_document_id: str,
+        version: int,
+    ) -> None:
+        """Record deferred GC of one physical version."""
+        self.version_deletes.append((logical_document_id, version))
 
     async def ensure_collection(self) -> None:
         """The in-memory collection is immediately searchable."""

@@ -26,7 +26,13 @@ from ._vdb import (
     MongoDBStore,
     ZvecStore,
 )
-from ._knowledge import KnowledgeBase
+from ._knowledge import (
+    DOC_VERSION_KEY,
+    KnowledgeBase,
+    LOGICAL_DOC_ID_KEY,
+    physical_document_id,
+    split_physical_document_id,
+)
 
 __all__ = [
     "ApproxTokenChunker",
@@ -50,4 +56,8 @@ __all__ = [
     "KnowledgeBase",
     "MongoDBStore",
     "ZvecStore",
+    "DOC_VERSION_KEY",
+    "LOGICAL_DOC_ID_KEY",
+    "physical_document_id",
+    "split_physical_document_id",
 ]

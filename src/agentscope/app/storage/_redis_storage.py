@@ -2493,6 +2493,135 @@ class RedisStorage(StorageBase):
                     continue
         return False
 
+    async def begin_knowledge_document_version(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        target_version: int,
+    ) -> bool:
+        """Reserve the in-flight build version under a WATCH guard."""
+        key = self._document_key(user_id, knowledge_base_id, document_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for _ in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return False
+                    record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    if (
+                        record.user_id != user_id
+                        or record.knowledge_base_id != knowledge_base_id
+                    ):
+                        await pipe.unwatch()
+                        return False
+                    if record.data.target_version < target_version:
+                        record.data.target_version = target_version
+                        record.updated_at = datetime.now()
+                        pipe.multi()
+                        pipe.set(key, record.model_dump_json())
+                        if self.key_ttl is not None:
+                            pipe.expire(key, self.key_ttl)
+                        await pipe.execute()
+                    else:
+                        await pipe.unwatch()
+                    return True
+                except _watch_error():
+                    continue
+        return False
+
+    async def activate_knowledge_document_version(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        target_version: int,
+        chunk_count: int,
+    ) -> bool:
+        """Atomically flip the version pointer under a WATCH guard.
+
+        The conditional ``target_version`` check plus Redis WATCH makes
+        this a compare-and-swap: only the worker owning the in-flight
+        version can publish it, and the pointer / stale list / status
+        land in one serialized write that retrieval reads as a single
+        visibility boundary.
+        """
+        key = self._document_key(user_id, knowledge_base_id, document_id)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for _ in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return False
+                    record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    if (
+                        record.user_id != user_id
+                        or record.knowledge_base_id != knowledge_base_id
+                        or record.data.target_version != target_version
+                    ):
+                        await pipe.unwatch()
+                        return False
+
+                    previous_active = record.data.active_version
+                    record.data.active_version = target_version
+                    record.data.target_version = target_version
+                    record.data.chunk_count = chunk_count
+                    record.data.error = None
+                    if previous_active and previous_active != target_version:
+                        if previous_active not in record.data.stale_versions:
+                            record.data.stale_versions.append(
+                                previous_active,
+                            )
+                    record.status = "ready"
+                    record.updated_at = datetime.now()
+                    pipe.multi()
+                    pipe.set(key, record.model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    await pipe.execute()
+                    return True
+                except _watch_error():
+                    continue
+        return False
+
+    async def clear_stale_knowledge_document_versions(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        stale_versions: list[int],
+    ) -> None:
+        """Trim garbage-collected versions from the stale-version list."""
+        key = self._document_key(user_id, knowledge_base_id, document_id)
+        removed = set(stale_versions)
+        async with self._client.pipeline(transaction=True) as pipe:
+            for _ in range(3):
+                try:
+                    await pipe.watch(key)
+                    raw = await pipe.get(key)
+                    if not raw:
+                        await pipe.unwatch()
+                        return
+                    record = KnowledgeDocumentRecord.model_validate_json(raw)
+                    record.data.stale_versions = [
+                        version
+                        for version in record.data.stale_versions
+                        if version not in removed
+                    ]
+                    record.updated_at = datetime.now()
+                    pipe.multi()
+                    pipe.set(key, record.model_dump_json())
+                    if self.key_ttl is not None:
+                        pipe.expire(key, self.key_ttl)
+                    await pipe.execute()
+                    return
+                except _watch_error():
+                    continue
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,

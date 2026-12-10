@@ -98,6 +98,47 @@ class KnowledgeDocumentData(BaseModel):
     """The final chunk count, written by the worker when the document
     reaches ``ready``."""
 
+    active_version: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Monotonic version number currently visible to retrieval. "
+            "``0`` means no version has ever been published; each "
+            "re-index publishes ``active_version + 1`` and flips this "
+            "pointer in a single atomic write."
+        ),
+    )
+    """The retrieval-visible version pointer. Queries route to the
+    physical vector-store document ``"<document_id>#v<active_version>"``.
+    The pointer only advances, and its update is the single atomic
+    visibility boundary during a document re-index — readers therefore
+    see either the whole old version or the whole new one, never a
+    mix or an empty gap."""
+
+    target_version: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Version currently being built by a worker. Equals "
+            "``active_version`` while idle; set to "
+            "``active_version + 1`` while an update is in flight."
+        ),
+    )
+    """The in-flight build version. A failed build leaves this ahead of
+    :attr:`active_version`; a retry reuses the same number so the
+    half-written physical document is overwritten idempotently."""
+
+    stale_versions: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Physical version numbers whose chunks are no longer routed "
+            "to but have not yet been garbage-collected."
+        ),
+    )
+    """Old physical versions awaiting deferred deletion. They are
+    invisible to retrieval (the routing pointer has moved on) so GC can
+    run after the atomic switch without affecting query correctness."""
+
 
 class KnowledgeDocumentRecord(_RecordBase):
     """A persisted knowledge document record.

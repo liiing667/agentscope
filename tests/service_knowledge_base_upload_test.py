@@ -200,12 +200,57 @@ class _FakeKnowledge:
         """
         await self._vector_store.delete(self._collection_name, document_id)
 
+    async def insert_document_version(
+        self,
+        chunks: list,
+        logical_document_id: str,
+        version: int,
+        document_metadata: dict | None = None,
+    ) -> str:
+        """Shadow-write one version under its physical id."""
+        from agentscope.rag._knowledge import physical_document_id
+
+        # Stamp the internal version keys exactly like the real
+        # KnowledgeBase so the fake vector store keeps the identity the
+        # application-layer version filter relies on.
+        stamped = [
+            chunk.model_copy(
+                update={
+                    "metadata": {
+                        **(chunk.metadata or {}),
+                        "_logical_doc_id": logical_document_id,
+                        "_doc_version": version,
+                    },
+                },
+            )
+            for chunk in chunks
+        ]
+        physical_id = physical_document_id(logical_document_id, version)
+        return await self.insert_document(
+            stamped,
+            document_id=physical_id,
+            document_metadata=document_metadata,
+        )
+
+    async def delete_document_version(
+        self,
+        logical_document_id: str,
+        version: int,
+    ) -> None:
+        """Delete one physical version from the bound fake store."""
+        from agentscope.rag._knowledge import physical_document_id
+
+        await self.delete_document(
+            physical_document_id(logical_document_id, version),
+        )
+
     async def list_chunks(
         self,
         document_id: str,
         *,
         offset: int = 0,
         limit: int = 30,
+        version: int | None = None,
     ) -> list:
         """Delegate chunk listing to the bound fake vector store.
 
@@ -216,11 +261,17 @@ class _FakeKnowledge:
                 Number of leading chunks to skip.
             limit (`int`, defaults to ``30``):
                 Maximum number of chunks to return.
+            version (`int | None`, optional):
+                Physical version to read; ``None`` uses the raw id.
 
         Returns:
             `list`:
                 The requested page of chunks.
         """
+        if version is not None:
+            from agentscope.rag._knowledge import physical_document_id
+
+            document_id = physical_document_id(document_id, version)
         return await self._vector_store.list_chunks(
             self._collection_name,
             document_id,
@@ -228,7 +279,12 @@ class _FakeKnowledge:
             limit=limit,
         )
 
-    async def search(self, queries: list, top_k: int = 5) -> list:
+    async def search(
+        self,
+        queries: list,
+        top_k: int = 5,
+        version_routing: dict | None = None,
+    ) -> list:
         """Return an empty result list — search is out of scope here.
 
         Args:
@@ -236,13 +292,15 @@ class _FakeKnowledge:
                 The query inputs; ignored.
             top_k (`int`, defaults to ``5``):
                 The maximum result count; ignored.
+            version_routing (`dict | None`, optional):
+                Active-version map; accepted for signature parity.
 
         Returns:
             `list`:
                 Always empty — the upload tests do not exercise
                 retrieval.
         """
-        del queries, top_k  # unused — see docstring
+        del queries, top_k, version_routing  # unused — see docstring
         return []
 
 

@@ -41,6 +41,71 @@ from ._vdb import DocumentSummary
 
 _ModelLoader = Callable[[], Awaitable[EmbeddingModelBase]]
 
+# Internal chunk-metadata keys carrying the *logical* document identity
+# and its version. The underscore prefix keeps them out of the user-facing
+# metadata namespace (parser-supplied keys have no prefix). The application
+# layer filters retrieval on these keys so that, while a document is being
+# re-indexed, each logical document exposes exactly one complete version.
+LOGICAL_DOC_ID_KEY = "_logical_doc_id"
+DOC_VERSION_KEY = "_doc_version"
+
+# Separator between the logical document id and its physical version.
+# ``uuid4().hex`` (the logical id space) never contains ``#``, so the
+# physical id can always be split back unambiguously.
+PHYSICAL_DOC_SEPARATOR = "#v"
+
+# Retrieval widens the vector recall by this factor before the application
+# layer applies version filtering, so a stale-version chunk occupying a
+# top-k slot cannot crowd out a visible one. A single document holds at
+# most 200 chunks on the target deployment, keeping the widened candidate
+# set small and the query budget within the 500 ms requirement.
+VERSION_CANDIDATE_FACTOR = 4
+
+
+def physical_document_id(logical_document_id: str, version: int) -> str:
+    """Return the physical vector-store id for one document version.
+
+    Every published version of a logical document lives under its own
+    physical id, which is what lets the old and the new version coexist
+    during an atomic update instead of overwriting each other.
+
+    Args:
+        logical_document_id (`str`):
+            The stable document id used by the API and storage.
+        version (`int`):
+            The positive, monotonically increasing version number.
+
+    Returns:
+        `str`:
+        ``"<logical_document_id>#v<version>"``.
+    """
+    if version <= 0:
+        raise ValueError("Document version must be a positive integer.")
+    return f"{logical_document_id}{PHYSICAL_DOC_SEPARATOR}{version}"
+
+
+def split_physical_document_id(
+    physical_document_id: str,
+) -> tuple[str, int] | None:
+    """Inverse of :func:`physical_document_id`.
+
+    Args:
+        physical_document_id (`str`):
+            A physical id possibly produced by
+            :func:`physical_document_id`.
+
+    Returns:
+        `tuple[str, int] | None`:
+            The ``(logical_id, version)`` pair, or ``None`` when the id
+            is a legacy unversioned one.
+    """
+    logical_id, separator, suffix = physical_document_id.rpartition(
+        PHYSICAL_DOC_SEPARATOR,
+    )
+    if not separator or not logical_id or not suffix.isdigit():
+        return None
+    return logical_id, int(suffix)
+
 
 class KnowledgeBase:
     """Runtime handle for one knowledge base.
@@ -256,6 +321,7 @@ class KnowledgeBase:
         queries: list[str | TextBlock | DataBlock],
         top_k: int = 5,
         score_threshold: float | None = None,
+        version_routing: dict[str, int] | None = None,
     ) -> list[VectorSearchResult]:
         """Search the knowledge base with one or more queries.
 
@@ -265,6 +331,18 @@ class KnowledgeBase:
         ``(document_id, chunk_index)`` keeping the best score,
         optionally filtered by ``score_threshold``, sorted by
         descending score, and truncated to ``top_k``.
+
+        When ``version_routing`` maps a logical document id to its
+        active version, retrieval is restricted to that exact version:
+        chunks belonging to any other (stale or in-flight) version of
+        the same logical document are filtered out in the application
+        layer. This is the read half of the atomic document-update
+        protocol — the vector store keeps several physical versions
+        side by side and the routing table decides which one each
+        query observes, so a re-index never exposes a mixed or empty
+        document. The recall candidate set is widened by
+        :data:`VERSION_CANDIDATE_FACTOR` before filtering so hidden
+        versions cannot displace visible hits.
 
         Args:
             queries (`list[str | TextBlock | DataBlock]`):
@@ -283,6 +361,10 @@ class KnowledgeBase:
                 a distance metric reports negated distances, so the
                 threshold is negative there.  ``None`` disables
                 filtering.
+            version_routing (`dict[str, int] | None`, optional):
+                Mapping of logical document id to the only version
+                visible to this call. ``None`` applies no version
+                filtering (standalone / legacy usage).
 
         Returns:
             `list[VectorSearchResult]`:
@@ -309,13 +391,20 @@ class KnowledgeBase:
         response = await model(queries)
         await self.ensure_collection()
 
+        # Widen recall when version filtering will drop a fraction of
+        # the hits. Bounded by the per-document 200-chunk scale, this
+        # stays a constant-cost operation well inside the query budget.
+        effective_top_k = (
+            top_k * VERSION_CANDIDATE_FACTOR if version_routing else top_k
+        )
+
         async def search_vector(
             vector: list[float],
         ) -> list[VectorSearchResult]:
             return await self._vector_store.search(
                 collection=self._collection,
                 query_vector=vector,
-                top_k=top_k,
+                top_k=effective_top_k,
                 metadata_filter=self._metadata_filter,
             )
 
@@ -351,11 +440,27 @@ class KnowledgeBase:
                     and result.score < score_threshold
                 ):
                     continue
+                logical_id, version = self._resolve_version_identity(
+                    result,
+                )
+                if version_routing is not None:
+                    # Keep only the active version of each logical
+                    # document. Versions absent from the routing table
+                    # (legacy unversioned chunks) are dropped when the
+                    # caller opted into version control.
+                    if version_routing.get(logical_id) != version:
+                        continue
+                    # Surface the stable logical id to callers even
+                    # though the store holds a per-version physical id.
+                    if result.document_id != logical_id:
+                        result = result.model_copy(
+                            update={"document_id": logical_id},
+                        )
                 # ``(document_id, chunk_index)`` is the stable identity
                 # of a chunk: it survives reindex (block UUIDs do not)
                 # and uniquely names "this slice of that document"
                 # regardless of which query surfaced it.
-                key = (result.document_id, result.chunk.chunk_index)
+                key = (logical_id, result.chunk.chunk_index)
                 if key not in best or result.score > best[key].score:
                     best[key] = result
 
@@ -365,6 +470,40 @@ class KnowledgeBase:
             reverse=True,
         )
         return merged[:top_k]
+
+    # ------------------------------------------------------------------
+    # Versioning helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _resolve_version_identity(
+        result: VectorSearchResult,
+    ) -> tuple[str, int]:
+        """Resolve a hit to its ``(logical document id, version)``.
+
+        Versioned chunks carry both keys in their metadata (written by
+        :meth:`insert_document_version`). Legacy chunks predate the
+        atomic-update protocol and have neither — they are reported as
+        logical id ``result.document_id`` at version ``1`` so callers
+        without a routing table keep working unchanged.
+
+        Args:
+            result (`VectorSearchResult`):
+                One raw hit from the vector store.
+
+        Returns:
+            `tuple[str, int]`:
+                The logical document id and its version.
+        """
+        metadata = result.chunk.metadata or {}
+        logical_id = metadata.get(LOGICAL_DOC_ID_KEY)
+        version = metadata.get(DOC_VERSION_KEY)
+        if isinstance(logical_id, str) and isinstance(version, int):
+            return logical_id, version
+        parsed = split_physical_document_id(result.document_id)
+        if parsed is not None:
+            return parsed
+        return result.document_id, 1
 
     # ------------------------------------------------------------------
     # Document management
@@ -502,6 +641,84 @@ class KnowledgeBase:
                 document_id,
             )
 
+    async def insert_document_version(
+        self,
+        chunks: list[Chunk],
+        logical_document_id: str,
+        version: int,
+        document_metadata: dict | None = None,
+    ) -> str:
+        """Write one complete document version into a shadow physical id.
+
+        This is the write half of the atomic document-update protocol.
+        The version is stored under the *physical* id
+        :func:`physical_document_id` (so it never overwrites the
+        currently active version) and every chunk is stamped with its
+        logical id + version, which :meth:`search` uses for application
+        -layer routing. The caller flips the storage-side version
+        pointer only after this returns and the search index is ready,
+        making the new version atomically visible while the old one
+        stays retrievable throughout the build.
+
+        Args:
+            chunks (`list[Chunk]`):
+                The fully parsed and chunked new version.
+            logical_document_id (`str`):
+                The stable, API-visible document id.
+            version (`int`):
+                Positive, monotonically increasing version number.
+            document_metadata (`dict | None`, optional):
+                Document-level metadata merged into every chunk.
+
+        Returns:
+            `str`:
+                The physical document id the version was stored under.
+        """
+        physical_id = physical_document_id(logical_document_id, version)
+        # Stamp the version keys directly onto each chunk with the
+        # HIGHEST precedence: routing correctness must not depend on
+        # parser-supplied metadata, which ``insert_document`` would
+        # otherwise let win over document-level metadata. Underscore
+        # prefix keeps these internal keys out of the user namespace.
+        stamped_chunks = [
+            chunk.model_copy(
+                update={
+                    "metadata": {
+                        **chunk.metadata,
+                        LOGICAL_DOC_ID_KEY: logical_document_id,
+                        DOC_VERSION_KEY: version,
+                    },
+                },
+            )
+            for chunk in chunks
+        ]
+        await self.insert_document(
+            chunks=stamped_chunks,
+            document_id=physical_id,
+            document_metadata=document_metadata,
+        )
+        return physical_id
+
+    async def delete_document_version(
+        self,
+        logical_document_id: str,
+        version: int,
+    ) -> None:
+        """Delete one physical version without touching any other.
+
+        Used for deferred garbage collection after the version pointer
+        has moved on. Idempotent: deleting an already-collected version
+        is a no-op at the vector-store level.
+
+        Args:
+            logical_document_id (`str`):
+                The stable, API-visible document id.
+            version (`int`):
+                The physical version to remove.
+        """
+        physical_id = physical_document_id(logical_document_id, version)
+        await self.delete_document(physical_id)
+
     async def list_documents(self) -> list["DocumentSummary"]:
         """List all distinct source documents in this knowledge base.
 
@@ -524,11 +741,18 @@ class KnowledgeBase:
         *,
         offset: int = 0,
         limit: int = 30,
+        version: int | None = None,
     ) -> list[Chunk]:
         """List one document's chunks ordered by ``chunk_index``.
 
         Filtered by :attr:`metadata_filter` when set, so callers only
         ever see chunks within their own scope.
+
+        Pass ``version`` to browse a specific physical version; the
+        logical ``document_id`` is translated to its physical id. This
+        keeps chunk browsing consistent with :meth:`search` during an
+        atomic update — readers always see the active, complete version
+        rather than whichever physical id happens to match first.
 
         Args:
             document_id (`str`):
@@ -538,6 +762,9 @@ class KnowledgeBase:
                 returned chunk's ``chunk_index``.
             limit (`int`, defaults to ``30``):
                 Maximum number of chunks to return.
+            version (`int | None`, optional):
+                Physical version to read. ``None`` treats
+                ``document_id`` as a raw (legacy) id.
 
         Returns:
             `list[Chunk]`:
@@ -550,9 +777,14 @@ class KnowledgeBase:
                 listing.
         """
         await self._ensure_document_collection()
+        physical_id = (
+            physical_document_id(document_id, version)
+            if version is not None
+            else document_id
+        )
         return await self._vector_store.list_chunks(
             self._collection,
-            document_id,
+            physical_id,
             offset=offset,
             limit=limit,
             metadata_filter=self._metadata_filter,

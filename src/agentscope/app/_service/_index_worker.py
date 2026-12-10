@@ -473,6 +473,18 @@ class IndexWorker:
                 f"No parser registered for media type {media_type!r}.",
             )
 
+        # ---- reserve the build version ----
+        # Persist the target version before any expensive work so a
+        # crash / retry reuses the same physical id (idempotent
+        # upsert) instead of orphaning one version per attempt.
+        target_version = self._next_version(record)
+        await self._storage.begin_knowledge_document_version(
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+            target_version=target_version,
+        )
+
         # ---- parsing ----
         await self._storage.update_knowledge_document_status(
             user_id,
@@ -536,22 +548,34 @@ class IndexWorker:
                 )
                 for index, chunk in enumerate(text_chunks)
             ]
-        # A retry re-runs the whole pipeline. Records are keyed by
-        # (document_id, chunk_index), so re-inserting overwrites in
-        # place — but a re-parse that yields fewer chunks would leave
-        # the old tail behind, so drop the previous vectors first.
+        # ---- atomic versioned re-index ----
         #
-        # The trade-off: between this delete and the insert below the
-        # document is unsearchable, where before it kept a complete but
-        # stale set; and a first-time index pays a no-op delete. The
-        # narrow alternative — insert, then drop only
-        # ``chunk_index >= len(chunks)`` — needs a vector-store API that
-        # deletes by more than ``document_id``, which is not worth a new
-        # abstract method for a retry-only window.
-        await knowledge.delete_document(document_id)
-        await knowledge.insert_document(
+        # The old "delete then insert" sequence left a retrieval gap
+        # (and "insert then delete" would mix two versions). Instead we
+        # shadow-write the whole new version under a distinct physical
+        # id while the active version keeps serving complete results,
+        # then flip the version pointer in one storage write — the only
+        # visibility boundary — and garbage-collect the old version
+        # afterwards. See docs/knowledge_document_atomic_update.md.
+        # Re-read the record: target_version was reserved before the
+        # parse/chunk phases and is the source of truth from here on.
+        record = await self._storage.get_knowledge_document(
+            user_id,
+            knowledge_base_id,
+            document_id,
+        )
+        if record is None:
+            raise RuntimeError(
+                f"Document {document_id} vanished during indexing.",
+            )
+        # Refresh the payload handle so metadata below reflects the
+        # post-reservation record rather than the start-of-pipeline one.
+        data = record.data
+        target_version = self._next_version(record)
+        await knowledge.insert_document_version(
             chunks=chunks,
-            document_id=document_id,
+            logical_document_id=document_id,
+            version=target_version,
             document_metadata={
                 "filename": data.filename,
                 "media_type": media_type,
@@ -559,17 +583,109 @@ class IndexWorker:
             },
         )
 
-        # Insertion can succeed while the vector index is unavailable.
+        # Make sure the search index covers the new version BEFORE the
+        # pointer flip so the new version is fully retrievable the
+        # instant it becomes active (no post-switch build window).
         await knowledge.ensure_collection()
 
-        # ---- ready ----
-        await self._storage.update_knowledge_document_status(
-            user_id,
-            knowledge_base_id,
-            document_id,
-            "ready",
+        # ---- atomic pointer switch (single visibility boundary) ----
+        switched = await self._storage.activate_knowledge_document_version(
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+            target_version=target_version,
             chunk_count=len(chunks),
         )
+        if not switched:
+            # Lost an optimistic race (e.g. a newer update committed
+            # first). Discard this shadow version and surface a
+            # terminal error; the active version was never disturbed.
+            await knowledge.delete_document_version(
+                document_id,
+                target_version,
+            )
+            raise RuntimeError(
+                f"Document {document_id} changed during indexing; "
+                "discarded the stale candidate version.",
+            )
+
+        # ---- deferred garbage collection ----
+        # Runs after the switch, so it can never create a retrieval
+        # gap. Failures only leave invisible orphan chunks, which the
+        # next update / sweep cleans up idempotently.
+        await self._garbage_collect_stale_versions(
+            user_id=user_id,
+            knowledge_base_id=knowledge_base_id,
+            document_id=document_id,
+            knowledge_handle=knowledge,
+        )
+
+    @staticmethod
+    def _next_version(record: Any) -> int:
+        """Compute the version this build should publish.
+
+        A first upload starts at version 1. A retry of a failed build
+        reuses its in-flight ``target_version`` so the half-written
+        physical document is overwritten idempotently rather than
+        leaking an ever-growing chain of orphan versions.
+
+        Args:
+            record (`Any`):
+                The current :class:`KnowledgeDocumentRecord`.
+
+        Returns:
+            `int`:
+                The positive version number to write.
+        """
+        data = record.data
+        target = getattr(data, "target_version", 0)
+        active = getattr(data, "active_version", 0)
+        if target > active:
+            return target
+        return active + 1
+
+    async def _garbage_collect_stale_versions(
+        self,
+        *,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        knowledge_handle: Any,
+    ) -> None:
+        """Delete physical versions no longer routed to, idempotently.
+
+        Reads the post-switch record to learn which versions are stale,
+        deletes each one, and clears the persisted list on success. Any
+        failure is logged and swallowed: stale versions are already
+        invisible to retrieval, and a later run retries the cleanup.
+        """
+        try:
+            latest = await self._storage.get_knowledge_document(
+                user_id,
+                knowledge_base_id,
+                document_id,
+            )
+            if latest is None:
+                return
+            stale = list(getattr(latest.data, "stale_versions", []) or [])
+            for version in stale:
+                await knowledge_handle.delete_document_version(
+                    document_id,
+                    version,
+                )
+            if stale:
+                await self._storage.clear_stale_knowledge_document_versions(
+                    user_id=user_id,
+                    knowledge_base_id=knowledge_base_id,
+                    document_id=document_id,
+                    stale_versions=stale,
+                )
+        except Exception:  # noqa: BLE001 — GC must never fail the update
+            logger.exception(
+                "Deferred GC of old versions failed for %s; "
+                "orphan chunks will be cleaned up later.",
+                document_id,
+            )
 
     def _csv_media_type(
         self,

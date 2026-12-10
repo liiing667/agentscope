@@ -1345,6 +1345,115 @@ class StorageBase(ABC):
         """
         raise NotImplementedError("Atomic document retry is not supported")
 
+    async def begin_knowledge_document_version(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        target_version: int,
+    ) -> bool:
+        """Reserve ``target_version`` as the in-flight build version.
+
+        Called once, before the expensive parse/chunk/embed work, so a
+        crash and retry reuse the same physical version id (the vector
+        backends upsert on deterministic ids) instead of leaking one
+        orphan version per attempt. Idempotent: re-reserving the same
+        target version is a no-op success.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            knowledge_base_id (`str`):
+                The parent knowledge base id.
+            document_id (`str`):
+                The document about to be (re)built.
+            target_version (`int`):
+                The version to reserve; must be ``active_version + 1``
+                or equal to an already-reserved in-flight version.
+
+        Returns:
+            `bool`:
+                ``True`` when the reservation is in place; ``False``
+                for a missing / out-of-scope record.
+        """
+        raise NotImplementedError(
+            "Document version reservation is not supported",
+        )
+
+    async def activate_knowledge_document_version(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        target_version: int,
+        chunk_count: int,
+    ) -> bool:
+        """Atomically publish a freshly built document version.
+
+        This is the single visibility boundary of an atomic document
+        update: in one conditional write it moves the active version
+        pointer to ``target_version``, records the previous version as
+        stale (for deferred garbage collection), refreshes
+        ``chunk_count`` and sets the status to ``ready``. Readers that
+        fetch the record before this commit route to the old version;
+        readers after it route to the new version — no reader ever sees
+        a mixed or empty document.
+
+        The write is conditional on the record still owning
+        ``target_version`` as its in-flight build, so a competing update
+        that already committed a newer version makes this call return
+        ``False`` instead of rewinding the pointer.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            knowledge_base_id (`str`):
+                The parent knowledge base id.
+            document_id (`str`):
+                The document whose version is being published.
+            target_version (`int`):
+                The version the worker just finished writing.
+            chunk_count (`int`):
+                Number of chunks in the published version.
+
+        Returns:
+            `bool`:
+                ``True`` when the pointer advanced; ``False`` when the
+                record is missing, out of scope, or no longer waits on
+                this version.
+        """
+        raise NotImplementedError(
+            "Atomic document version activation is not supported",
+        )
+
+    async def clear_stale_knowledge_document_versions(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        stale_versions: list[int],
+    ) -> None:
+        """Drop the given versions from the record's stale-version list.
+
+        Called after their physical chunks have been garbage-collected.
+        Only entries present in both the persisted list and
+        ``stale_versions`` are removed, so a concurrent update adding a
+        new stale version never loses track of it.
+
+        Args:
+            user_id (`str`):
+                The owner user id.
+            knowledge_base_id (`str`):
+                The parent knowledge base id.
+            document_id (`str`):
+                The document whose stale list is being trimmed.
+            stale_versions (`list[int]`):
+                The physical versions whose chunks were just deleted.
+        """
+        raise NotImplementedError(
+            "Stale document version cleanup is not supported",
+        )
+
     @abstractmethod
     async def acquire_knowledge_document_lease(
         self,

@@ -739,11 +739,13 @@ class KnowledgeBaseService:
             document_id,
         )
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
+        active_version = getattr(document.data, "active_version", 0)
         try:
             chunks = await knowledge.list_chunks(
                 document_id,
                 offset=(page - 1) * page_size,
                 limit=page_size,
+                version=active_version or None,
             )
         except NotImplementedError as exc:
             raise HTTPException(
@@ -874,7 +876,20 @@ class KnowledgeBaseService:
             return
 
         knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
-        await knowledge.delete_document(document_id)
+        # Remove every physical version: the active one, any stale
+        # versions awaiting GC, and any half-built in-flight version.
+        # Each deletion is an idempotent no-op when the version is gone.
+        data = record.data
+        active_version = getattr(data, "active_version", 0)
+        target_version = getattr(data, "target_version", 0)
+        stale_versions = list(getattr(data, "stale_versions", []) or [])
+        all_versions = {
+            version
+            for version in (active_version, target_version, *stale_versions)
+            if version > 0
+        }
+        for version in sorted(all_versions):
+            await knowledge.delete_document_version(document_id, version)
         await self._storage.delete_knowledge_document(
             owner_id,
             knowledge_base_id,
@@ -885,6 +900,41 @@ class KnowledgeBaseService:
     # ------------------------------------------------------------------
     # Search
     # ------------------------------------------------------------------
+
+    async def _build_version_routing(
+        self,
+        owner_id: str,
+        knowledge_base_id: str,
+    ) -> dict[str, int]:
+        """Build the ``{logical document id: active version}`` map.
+
+        One list read per query returns every document record in the
+        KB; the routing table is a point-in-time snapshot, so each
+        query observes a single coherent set of active versions even
+        while a re-index is flipping a pointer concurrently. Documents
+        that have never published (``active_version == 0``) are simply
+        absent, matching their absence from the vector store.
+
+        Args:
+            owner_id (`str`):
+                The owning user id (access already resolved).
+            knowledge_base_id (`str`):
+                The knowledge base to build routing for.
+
+        Returns:
+            `dict[str, int]`:
+                Mapping for every document with a published version.
+        """
+        records = await self._storage.list_knowledge_documents(
+            owner_id,
+            knowledge_base_id,
+        )
+        routing: dict[str, int] = {}
+        for record in records:
+            active_version = getattr(record.data, "active_version", 0)
+            if active_version > 0:
+                routing[record.id] = active_version
+        return routing
 
     async def search(
         self,
@@ -914,14 +964,32 @@ class KnowledgeBaseService:
                 ``404`` if the knowledge base is not visible to the
                 caller.
         """
-        knowledge = await self._resolve_knowledge(user_id, knowledge_base_id)
+        # One access resolution feeds both the runtime handle and the
+        # routing table, avoiding a duplicate authorisation round-trip.
+        access = await self._access.resolve_knowledge_base(
+            user_id,
+            knowledge_base_id,
+        )
         try:
-            return await knowledge.search(queries=[query], top_k=top_k)
+            knowledge = await _get_lazy_knowledge(
+                self._manager,
+                access.user_id,
+                knowledge_base_id,
+            )
         except KnowledgeBaseNotFoundError as exc:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=str(exc),
             ) from exc
+        version_routing = await self._build_version_routing(
+            access.user_id,
+            knowledge_base_id,
+        )
+        return await knowledge.search(
+            queries=[query],
+            top_k=top_k,
+            version_routing=version_routing,
+        )
 
     # ------------------------------------------------------------------
     # Internal helpers

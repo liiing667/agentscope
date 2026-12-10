@@ -2226,6 +2226,127 @@ class AsyncSQLAlchemyStorage(StorageBase):
             await sess.commit()
             return result.rowcount > 0
 
+    async def begin_knowledge_document_version(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        target_version: int,
+    ) -> bool:
+        """Persist the in-flight build version before the heavy work."""
+        async with self._session() as sess:
+            row = await sess.get(KnowledgeDocumentRow, document_id)
+            if (
+                row is None
+                or row.user_id != user_id
+                or row.knowledge_base_id != knowledge_base_id
+            ):
+                return False
+            record = _to_record(row, KnowledgeDocumentRecord)
+            # Idempotent reservation: a retry re-enters with the same
+            # target; only advance when nothing is in flight.
+            if record.data.target_version < target_version:
+                record.data.target_version = target_version
+                record.updated_at = _utcnow()
+                new_row = _from_record(KnowledgeDocumentRow, record)
+                row.payload = new_row.payload
+                row.updated_at = new_row.updated_at
+                await sess.commit()
+            return True
+
+    async def activate_knowledge_document_version(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        target_version: int,
+        chunk_count: int,
+    ) -> bool:
+        """Conditionally publish ``target_version`` in one transaction.
+
+        The guard ``data.target_version == target_version`` makes the
+        pointer flip compare-and-swap: only the worker that owns the
+        in-flight version can publish it. The active pointer, stale
+        list, chunk count and status all change inside the same
+        committed transaction, so retrieval never observes a partial
+        transition.
+        """
+        from sqlalchemy import update
+
+        async with self._session() as sess:
+            row = await sess.get(KnowledgeDocumentRow, document_id)
+            if (
+                row is None
+                or row.user_id != user_id
+                or row.knowledge_base_id != knowledge_base_id
+            ):
+                return False
+            record = _to_record(row, KnowledgeDocumentRecord)
+            if record.data.target_version != target_version:
+                return False
+
+            previous_active = record.data.active_version
+            record.data.active_version = target_version
+            record.data.target_version = target_version
+            record.data.chunk_count = chunk_count
+            record.data.error = None
+            # Only the superseded version becomes stale; the very
+            # first publish has no previous physical version.
+            if previous_active and previous_active != target_version:
+                stale = list(record.data.stale_versions)
+                if previous_active not in stale:
+                    stale.append(previous_active)
+                record.data.stale_versions = stale
+            record.status = "ready"
+            record.updated_at = _utcnow()
+            new_row = _from_record(KnowledgeDocumentRow, record)
+            result = await sess.execute(
+                update(KnowledgeDocumentRow)
+                .where(
+                    KnowledgeDocumentRow.id == document_id,
+                    KnowledgeDocumentRow.user_id == user_id,
+                    KnowledgeDocumentRow.knowledge_base_id
+                    == knowledge_base_id,
+                )
+                .values(
+                    status="ready",
+                    payload=new_row.payload,
+                    updated_at=new_row.updated_at,
+                )
+                .execution_options(synchronize_session=False),
+            )
+            await sess.commit()
+            return result.rowcount > 0
+
+    async def clear_stale_knowledge_document_versions(
+        self,
+        user_id: str,
+        knowledge_base_id: str,
+        document_id: str,
+        stale_versions: list[int],
+    ) -> None:
+        """Trim garbage-collected versions from the stale-version list."""
+        async with self._session() as sess:
+            row = await sess.get(KnowledgeDocumentRow, document_id)
+            if (
+                row is None
+                or row.user_id != user_id
+                or row.knowledge_base_id != knowledge_base_id
+            ):
+                return
+            record = _to_record(row, KnowledgeDocumentRecord)
+            removed = set(stale_versions)
+            record.data.stale_versions = [
+                version
+                for version in record.data.stale_versions
+                if version not in removed
+            ]
+            record.updated_at = _utcnow()
+            new_row = _from_record(KnowledgeDocumentRow, record)
+            row.payload = new_row.payload
+            row.updated_at = new_row.updated_at
+            await sess.commit()
+
     async def acquire_knowledge_document_lease(
         self,
         user_id: str,
